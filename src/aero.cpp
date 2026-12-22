@@ -353,9 +353,10 @@ Wrench computeFuselageWrenchBody(const Vec3& velAirBody,
     constexpr double kMachStart = 0.80;
     constexpr double kMachPeak = 1.08;
     constexpr double kMachSup = 1.22;
-    auto supDecay = [&](double m) {
-        constexpr double kJoinSq = kMachPeak * kMachPeak - 0.84;
-        return std::sqrt(kJoinSq) / std::sqrt(std::max(0.16, m * m - 0.84));
+    constexpr double kJoinSq = kMachPeak * kMachPeak - 0.84;
+    const double kJoinSqrt = std::sqrt(kJoinSq);
+    auto supDecay = [kJoinSqrt](double m) {
+        return kJoinSqrt / std::sqrt(std::max(0.16, m * m - 0.84));
     };
     if (mach > kMachStart) {
         if (mach <= kMachPeak) {
