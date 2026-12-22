@@ -1,0 +1,37 @@
+name: CMake Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure -C Release
+
+      - name: Run CLI smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: ./build/airplane_sim --duration 5 --csv build/smoke.csv --quiet
+
+      - name: Run CLI smoke test (Windows)
+        if: runner.os == 'Windows'
+        run: .\build\Release\airplane_sim.exe --duration 5 --csv build\smoke.csv --quiet

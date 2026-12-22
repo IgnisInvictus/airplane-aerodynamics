@@ -1,0 +1,24 @@
+# Build directories & artifacts
+build/
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+
+# Generated telemetry & plots
+*.csv
+output/
+__pycache__/
+*.pyc
+
+# Tooling & editor caches
+compile_commands.json
+.cache/
+.vscode/
+.vs/
+.idea/
+*.swp
+*.swo
+*~
