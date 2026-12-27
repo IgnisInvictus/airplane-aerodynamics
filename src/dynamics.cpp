@@ -34,14 +34,40 @@ StateDeriv computeDerivatives(const RigidBodyState& s,
     Vec3 windBody = q.rotateToBody(windNED);
     Vec3 velAirBody = s.velBody - windBody;
 
+    constexpr double kMaxSurfaceRad = degToRad(25.0);
+
     Atmosphere atm = sampleAtmosphere(-s.posNED.z);
-    AeroDiagnostics aeroDiag = computeAeroBET(velAirBody, s.omegaBody, atm, ctrl, p);
 
     // First-order turbojet spool lag: actual engineThrottle chases commanded ctrl.throttle
     double throttleCmd = std::clamp(ctrl.throttle, 0.0, 1.0);
     double throttleActual = std::clamp(s.engineThrottle, 0.0, 1.0);
     double spoolTau = (throttleCmd >= throttleActual) ? p.engineSpoolUpTau : p.engineSpoolDownTau;
     double dEngineThrottle = (throttleCmd - throttleActual) / std::max(1e-3, spoolTau);
+
+    // First-order control-surface actuator lag with slew-rate limiting
+    auto actuatorRate = [&](double cmd, double actual) {
+        double clampedCmd = std::clamp(cmd, -kMaxSurfaceRad, kMaxSurfaceRad);
+        double clampedAct = std::clamp(actual, -kMaxSurfaceRad, kMaxSurfaceRad);
+        double rawRate = (clampedCmd - clampedAct) / std::max(1e-4, p.actuatorTau);
+        return std::clamp(rawRate, -p.maxActuatorRateRadPerSec, p.maxActuatorRateRadPerSec);
+    };
+    double dElevatorPos = actuatorRate(ctrl.elevator, s.elevatorPos);
+    double dAileronPos  = actuatorRate(ctrl.aileron,  s.aileronPos);
+    double dRudderPos   = actuatorRate(ctrl.rudder,   s.rudderPos);
+
+    ControlInputs actualCtrl{
+        throttleActual,
+        std::clamp(s.elevatorPos, -kMaxSurfaceRad, kMaxSurfaceRad),
+        std::clamp(s.aileronPos,  -kMaxSurfaceRad, kMaxSurfaceRad),
+        std::clamp(s.rudderPos,   -kMaxSurfaceRad, kMaxSurfaceRad)
+    };
+    AeroDiagnostics aeroDiag = computeAeroBET(velAirBody, s.omegaBody, atm, actualCtrl, p,
+                                              s.wingDownwashRad);
+
+    // First-order wake convection downwash lag: tau = l_t / V
+    double steadyDownwash = computeSteadyDownwashRad(velAirBody, atm, p);
+    double wakeTau = std::max(0.015, p.tailMomentArmX / std::max(velAirBody.length(), 10.0));
+    double dWingDownwashRad = (steadyDownwash - s.wingDownwashRad) / wakeTau;
 
     Wrench prop = computeJetThrustBody(throttleActual, aeroDiag.mach, atm, p);
     Vec3 gravityBody = q.rotateToBody({0.0, 0.0, p.mass * kGravity});
@@ -72,16 +98,24 @@ StateDeriv computeDerivatives(const RigidBodyState& s,
         (p.ixz * netTorque.x + p.ixx * netTorque.z) / gamma
     };
 
-    return {dPosNED, dVelBody, dOrientation, dOmegaBody, dEngineThrottle};
+    return {
+        dPosNED, dVelBody, dOrientation, dOmegaBody,
+        dEngineThrottle, dElevatorPos, dAileronPos, dRudderPos, dWingDownwashRad
+    };
 }
 
 RigidBodyState advanceState(const RigidBodyState& s, const StateDeriv& d, double dt) {
+    constexpr double kMaxSurfaceRad = degToRad(25.0);
     return {
         s.posNED + d.dPosNED * dt,
         s.velBody + d.dVelBody * dt,
         (s.orientation + d.dOrientation * dt).normalized(),
         s.omegaBody + d.dOmegaBody * dt,
-        std::clamp(s.engineThrottle + d.dEngineThrottle * dt, 0.0, 1.0)
+        std::clamp(s.engineThrottle + d.dEngineThrottle * dt, 0.0, 1.0),
+        std::clamp(s.elevatorPos + d.dElevatorPos * dt, -kMaxSurfaceRad, kMaxSurfaceRad),
+        std::clamp(s.aileronPos  + d.dAileronPos * dt,  -kMaxSurfaceRad, kMaxSurfaceRad),
+        std::clamp(s.rudderPos   + d.dRudderPos * dt,   -kMaxSurfaceRad, kMaxSurfaceRad),
+        s.wingDownwashRad + d.dWingDownwashRad * dt
     };
 }
 

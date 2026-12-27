@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -10,6 +11,7 @@
 #include "atmosphere.hpp"
 #include "constants.hpp"
 #include "dynamics.hpp"
+#include "linearize.hpp"
 #include "quaternion.hpp"
 #include "trim.hpp"
 #include "vec3.hpp"
@@ -19,10 +21,15 @@ namespace {
 struct SimConfig {
     double initAlt = 9000.0;
     double initMach = 0.75;
-    double dt = 0.005;       // 200 Hz RK4 integration
-    double duration = 75.0;  // seconds
-    double csvInterval = 0.05; // 20 Hz CSV logging when enabled
+    double gammaDeg = 0.0;
+    double dt = 0.005;          // 200 Hz RK4 integration
+    double duration = 75.0;     // seconds
+    double csvInterval = 0.05;  // 20 Hz CSV logging when enabled
+    aero::Vec3 steadyWindNED{}; // [m/s] constant NED wind
+    double gustAmp = 0.0;       // [m/s] 1-cosine vertical updraft amplitude
+    double gustTime = 15.0;     // [s] gust start time
     std::string csvPath;
+    bool analyze = false;
     bool quiet = false;
     bool showHelp = false;
 };
@@ -32,8 +39,15 @@ void printUsage(const char* prog) {
               << "Options:\n"
               << "  --alt <meters>        Initial cruise altitude in meters (default: 9000)\n"
               << "  --mach <value>        Initial cruise Mach number (default: 0.75)\n"
+              << "  --gamma <deg>         Initial flight-path angle in degrees (default: 0)\n"
               << "  --dt <seconds>        RK4 integration timestep (default: 0.005)\n"
               << "  --duration <seconds>  Total simulation duration (default: 75)\n"
+              << "  --wind-n <m/s>        Steady North wind component (default: 0)\n"
+              << "  --wind-e <m/s>        Steady East wind component (default: 0)\n"
+              << "  --wind-d <m/s>        Steady Down wind component (default: 0)\n"
+              << "  --gust-amp <m/s>      1-cosine vertical gust amplitude (default: 0)\n"
+              << "  --gust-time <seconds> Vertical gust start time (default: 15)\n"
+              << "  --analyze             Print linearized flight-dynamics eigenmodes\n"
               << "  --csv <path>          Export flight telemetry to a CSV file\n"
               << "  --csv-dt <seconds>    Telemetry CSV sampling interval (default: 0.05)\n"
               << "  --quiet               Suppress console telemetry table\n"
@@ -43,8 +57,9 @@ void printUsage(const char* prog) {
 bool parseDoubleArg(const std::string& flag, const char* raw, double& out) {
     try {
         std::size_t idx = 0;
-        double val = std::stod(raw, &idx);
-        if (idx != std::string(raw).size() || !std::isfinite(val)) {
+        std::string s(raw);
+        double val = std::stod(s, &idx);
+        if (s.empty() || idx != s.size() || !std::isfinite(val)) {
             std::cerr << "ERROR: Invalid numeric value for " << flag << ": " << raw << "\n";
             return false;
         }
@@ -72,9 +87,15 @@ bool parseArgs(int argc, char* argv[], SimConfig& cfg) {
             return true;
         } else if (arg == "--quiet") {
             cfg.quiet = true;
+        } else if (arg == "--analyze") {
+            cfg.analyze = true;
         } else if (arg == "--csv") {
             const char* val = needValue(arg);
             if (!val) return false;
+            if (std::string(val).empty()) {
+                std::cerr << "ERROR: --csv path must not be empty.\n";
+                return false;
+            }
             cfg.csvPath = val;
         } else if (arg == "--alt") {
             const char* val = needValue(arg);
@@ -82,12 +103,30 @@ bool parseArgs(int argc, char* argv[], SimConfig& cfg) {
         } else if (arg == "--mach") {
             const char* val = needValue(arg);
             if (!val || !parseDoubleArg(arg, val, cfg.initMach)) return false;
+        } else if (arg == "--gamma") {
+            const char* val = needValue(arg);
+            if (!val || !parseDoubleArg(arg, val, cfg.gammaDeg)) return false;
         } else if (arg == "--dt") {
             const char* val = needValue(arg);
             if (!val || !parseDoubleArg(arg, val, cfg.dt)) return false;
         } else if (arg == "--duration") {
             const char* val = needValue(arg);
             if (!val || !parseDoubleArg(arg, val, cfg.duration)) return false;
+        } else if (arg == "--wind-n") {
+            const char* val = needValue(arg);
+            if (!val || !parseDoubleArg(arg, val, cfg.steadyWindNED.x)) return false;
+        } else if (arg == "--wind-e") {
+            const char* val = needValue(arg);
+            if (!val || !parseDoubleArg(arg, val, cfg.steadyWindNED.y)) return false;
+        } else if (arg == "--wind-d") {
+            const char* val = needValue(arg);
+            if (!val || !parseDoubleArg(arg, val, cfg.steadyWindNED.z)) return false;
+        } else if (arg == "--gust-amp") {
+            const char* val = needValue(arg);
+            if (!val || !parseDoubleArg(arg, val, cfg.gustAmp)) return false;
+        } else if (arg == "--gust-time") {
+            const char* val = needValue(arg);
+            if (!val || !parseDoubleArg(arg, val, cfg.gustTime)) return false;
         } else if (arg == "--csv-dt") {
             const char* val = needValue(arg);
             if (!val || !parseDoubleArg(arg, val, cfg.csvInterval)) return false;
@@ -97,11 +136,72 @@ bool parseArgs(int argc, char* argv[], SimConfig& cfg) {
         }
     }
 
-    if (cfg.dt <= 0.0 || cfg.duration < 0.0 || cfg.initMach <= 0.0 || cfg.csvInterval <= 0.0) {
-        std::cerr << "ERROR: dt, mach, and csv-dt must be positive, and duration must be non-negative.\n";
+    if (cfg.initAlt < -5000.0 || cfg.initAlt > 86000.0) {
+        std::cerr << "ERROR: --alt must be within [-5000, 86000] meters.\n";
+        return false;
+    }
+    if (cfg.initMach < 0.05 || cfg.initMach > 5.0) {
+        std::cerr << "ERROR: --mach must be within [0.05, 5.0].\n";
+        return false;
+    }
+    if (cfg.gammaDeg < -45.0 || cfg.gammaDeg > 45.0) {
+        std::cerr << "ERROR: --gamma must be within [-45, 45] degrees.\n";
+        return false;
+    }
+    if (cfg.dt < 1e-5 || cfg.dt > 0.1) {
+        std::cerr << "ERROR: --dt must be within [1e-5, 0.1] seconds.\n";
+        return false;
+    }
+    if (cfg.duration < 0.0 || cfg.duration > 1e5) {
+        std::cerr << "ERROR: --duration must be within [0, 100000] seconds.\n";
+        return false;
+    }
+    if (cfg.csvInterval <= 0.0) {
+        std::cerr << "ERROR: --csv-dt must be positive.\n";
+        return false;
+    }
+    if (cfg.gustTime < 0.0) {
+        std::cerr << "ERROR: --gust-time must be non-negative.\n";
         return false;
     }
     return true;
+}
+
+aero::Vec3 evaluateWindNED(double t, const SimConfig& cfg) {
+    aero::Vec3 wind = cfg.steadyWindNED;
+    constexpr double kGustDuration = 3.0;
+    if (cfg.gustAmp != 0.0 && t >= cfg.gustTime && t <= cfg.gustTime + kGustDuration) {
+        double phase = 2.0 * aero::kPi * (t - cfg.gustTime) / kGustDuration;
+        double updraft = 0.5 * cfg.gustAmp * (1.0 - std::cos(phase));
+        wind.z -= updraft; // NED +Z is down, so updraft is -Z
+    }
+    return wind;
+}
+
+void printModes(const char* heading, const std::vector<aero::EigenMode>& modes) {
+    std::cout << heading << "\n";
+    std::cout << "  Mode              | Real (1/s) | Imag (r/s) |  wn (r/s) |  Zeta  | Period(s) | T_1/2 or T_2(s) | Stability\n";
+    std::cout << "--------------------+------------+------------+-----------+--------+-----------+-----------------+----------\n";
+    std::cout << std::fixed << std::setprecision(4);
+    for (const aero::EigenMode& m : modes) {
+        std::cout << "  " << std::left << std::setw(18) << m.name << std::right << "| "
+                  << std::setw(10) << m.realPart << " | "
+                  << std::setw(10) << m.imagPart << " | "
+                  << std::setw(9) << m.omegaN << " | "
+                  << std::setw(6) << m.zeta << " | ";
+        if (m.isOscillatory) {
+            std::cout << std::setw(9) << m.periodSec << " | ";
+        } else {
+            std::cout << std::setw(9) << "-" << " | ";
+        }
+        if (m.halfDoubleTimeSec > 0.0) {
+            std::cout << std::setw(15) << m.halfDoubleTimeSec << " | ";
+        } else {
+            std::cout << std::setw(15) << "-" << " | ";
+        }
+        std::cout << (m.isStable ? "Stable" : "Unstable") << "\n";
+    }
+    std::cout << "\n";
 }
 
 struct DemoAutopilot {
@@ -191,13 +291,12 @@ int main(int argc, char* argv[]) {
     }
 
     aero::AircraftParams jet = aero::AircraftParams::makeSupersonicTrainer();
-    aero::Atmosphere initAtm = aero::sampleAtmosphere(cfg.initAlt);
-    double initSpeed = cfg.initMach * initAtm.speedOfSound;
+    const double gammaRad = aero::degToRad(cfg.gammaDeg);
 
-    aero::TrimResult trim = aero::solveLongitudinalTrim(cfg.initAlt, cfg.initMach, jet);
+    aero::TrimResult trim = aero::solveLongitudinalTrim(cfg.initAlt, cfg.initMach, jet, gammaRad);
     if (!trim.converged) {
-        std::cerr << "ERROR: Longitudinal trim solver failed to converge (maxResidual="
-                  << trim.maxResidual << ")\n";
+        std::cerr << "ERROR: Longitudinal trim solver failed (" << trim.status
+                  << ", maxResidual=" << trim.maxResidual << ")\n";
         return 1;
     }
 
@@ -221,41 +320,50 @@ int main(int argc, char* argv[]) {
         csvFile << std::fixed << std::setprecision(6);
         csvFile << "t_s,alt_m,mach,speed_mps,aoa_deg,beta_deg,roll_deg,pitch_deg,yaw_deg,"
                 << "p_dps,q_dps,r_dps,throttle_pct,thrust_kn,lift_kn,drag_kn,wave_drag_kn,"
-                << "stall_weight,phase\n";
+                << "stall_weight,phase,side_force_kn,qbar_kpa,eas_mps,nz_g,pos_n_m,pos_e_m\n";
     }
 
     if (!cfg.quiet) {
         std::cout << std::fixed << std::setprecision(4);
-        std::cout << "Trim solution (Alt=" << cfg.initAlt << " m, Mach=" << cfg.initMach << "): "
+        std::cout << "Trim solution (Alt=" << cfg.initAlt << " m, Mach=" << cfg.initMach
+                  << ", Gamma=" << cfg.gammaDeg << " deg): "
                   << "alpha=" << aero::radToDeg(trim.alpha) << " deg, "
+                  << "pitch=" << aero::radToDeg(trim.pitch) << " deg, "
                   << "elevator=" << aero::radToDeg(trim.elevator) << " deg, "
                   << "throttle=" << (trim.throttle * 100.0) << "% "
-                  << "(maxResidual=" << std::scientific << trim.maxResidual << std::fixed << ")\n\n";
+                  << "(iters=" << trim.iterations
+                  << ", maxResidual=" << std::scientific << trim.maxResidual << std::fixed << ")\n\n";
+    }
 
+    if (cfg.analyze) {
+        aero::LinearModel lin = aero::linearizeAndAnalyze(cfg.initAlt, cfg.initMach, trim, jet);
+        printModes("Longitudinal Flight Modes:", lin.longitudinalModes);
+        printModes("Lateral-Directional Flight Modes:", lin.lateralModes);
+    }
+
+    if (!cfg.quiet) {
         std::cout << std::fixed << std::setprecision(2);
         std::cout << "  t(s) |  Alt(m) |  Mach | AoA(deg) | Roll(deg) | Pitch(deg) | Eng(%) | Thrust(kN) | WaveD(kN) | Phase\n";
         std::cout << "-------+---------+-------+----------+-----------+------------+--------+------------+-----------+--------------------\n";
     }
 
-    aero::RigidBodyState state;
-    state.posNED = {0.0, 0.0, -cfg.initAlt};
-    state.orientation = aero::Quaternion::fromEuler(0.0, trim.alpha, 0.0);
-    state.velBody = {initSpeed * std::cos(trim.alpha), 0.0, initSpeed * std::sin(trim.alpha)};
-    state.omegaBody = {0.0, 0.0, 0.0};
-    state.engineThrottle = trim.throttle;
+    aero::RigidBodyState state = aero::makeTrimmedState(cfg.initAlt, cfg.initMach, trim, jet);
 
-    const int totalSteps = static_cast<int>(std::lround(cfg.duration / cfg.dt));
-    const int printStep2s = std::max(1, static_cast<int>(std::lround(2.0 / cfg.dt)));
-    const int printStep1s = std::max(1, static_cast<int>(std::lround(1.0 / cfg.dt)));
-    const int csvStride = std::max(1, static_cast<int>(std::lround(cfg.csvInterval / cfg.dt)));
+    const std::int64_t totalSteps = static_cast<std::int64_t>(std::llround(cfg.duration / cfg.dt));
+    const std::int64_t printStep2s = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(2.0 / cfg.dt)));
+    const std::int64_t printStep1s = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(1.0 / cfg.dt)));
+    const std::int64_t csvStride = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(cfg.csvInterval / cfg.dt)));
 
     DemoAutopilot autopilot;
 
-    for (int step = 0; step <= totalSteps; ++step) {
-        double t = step * cfg.dt;
+    for (std::int64_t step = 0; step <= totalSteps; ++step) {
+        double t = static_cast<double>(step) * cfg.dt;
         aero::Atmosphere atm = aero::sampleAtmosphere(-state.posNED.z);
-        double speed = state.velBody.length();
-        double mach = speed / atm.speedOfSound;
+        aero::Vec3 windNED = evaluateWindNED(t, cfg);
+        aero::Vec3 windBody = state.orientation.rotateToBody(windNED);
+        aero::Vec3 velAirBody = state.velBody - windBody;
+        double airspeed = velAirBody.length();
+        double mach = airspeed / atm.speedOfSound;
 
         const char* phase = "Subsonic Cruise";
         aero::ControlInputs ctrl = autopilot.compute(t, cfg.dt, cfg.initAlt, trim, state, mach, phase);
@@ -266,11 +374,19 @@ int main(int argc, char* argv[]) {
         bool shouldWriteCsv = csvFile.is_open() && (step % csvStride == 0 || step == totalSteps);
 
         if (shouldPrint || shouldWriteCsv) {
-            aero::AeroDiagnostics diag = aero::computeAeroBET(state.velBody, state.omegaBody, atm, ctrl, jet);
+            aero::ControlInputs actualCtrl{
+                state.engineThrottle, state.elevatorPos, state.aileronPos, state.rudderPos
+            };
+            aero::AeroDiagnostics diag = aero::computeAeroBET(
+                velAirBody, state.omegaBody, atm, actualCtrl, jet, state.wingDownwashRad);
             aero::Wrench prop = aero::computeJetThrustBody(state.engineThrottle, diag.mach, atm, jet);
             aero::EulerAngles e = state.orientation.toEuler();
-            double aoa = std::atan2(state.velBody.z, state.velBody.x);
-            double beta = (speed > 1e-6) ? std::asin(std::clamp(state.velBody.y / speed, -1.0, 1.0)) : 0.0;
+            double aoa = std::atan2(velAirBody.z, velAirBody.x);
+            double beta = (airspeed > 1e-6)
+                ? std::asin(std::clamp(velAirBody.y / airspeed, -1.0, 1.0))
+                : 0.0;
+            double eas = airspeed * std::sqrt(atm.density / aero::kSeaLevelRho);
+            double nzG = -(diag.wrench.force.z + prop.force.z) / (jet.mass * aero::kGravity);
 
             if (shouldPrint) {
                 std::cout << std::setw(6) << t << " | "
@@ -289,7 +405,7 @@ int main(int argc, char* argv[]) {
                 csvFile << t << ','
                         << (-state.posNED.z) << ','
                         << diag.mach << ','
-                        << speed << ','
+                        << airspeed << ','
                         << aero::radToDeg(aoa) << ','
                         << aero::radToDeg(beta) << ','
                         << aero::radToDeg(e.roll) << ','
@@ -304,15 +420,31 @@ int main(int argc, char* argv[]) {
                         << (diag.totalDrag / 1000.0) << ','
                         << (diag.totalWaveDrag / 1000.0) << ','
                         << diag.avgStallWeight << ','
-                        << phase << '\n';
+                        << phase << ','
+                        << (diag.totalSideForce / 1000.0) << ','
+                        << (diag.dynamicPressure / 1000.0) << ','
+                        << eas << ','
+                        << nzG << ','
+                        << state.posNED.x << ','
+                        << state.posNED.y << '\n';
             }
         }
 
-        state = aero::stepRK4(state, ctrl, jet, cfg.dt);
+        if (step < totalSteps) {
+            state = aero::stepRK4(state, ctrl, jet, cfg.dt, windNED);
+        }
     }
 
-    if (!cfg.quiet && csvFile.is_open()) {
-        std::cout << "\nSaved CSV telemetry to: " << cfg.csvPath << "\n";
+    if (csvFile.is_open()) {
+        csvFile.flush();
+        if (!csvFile.good()) {
+            std::cerr << "ERROR: Failed writing CSV telemetry to: " << cfg.csvPath << "\n";
+            return 1;
+        }
+        csvFile.close();
+        if (!cfg.quiet) {
+            std::cout << "\nSaved CSV telemetry to: " << cfg.csvPath << "\n";
+        }
     }
 
     return 0;

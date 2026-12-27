@@ -1,5 +1,9 @@
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <complex>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -9,6 +13,7 @@
 #include "atmosphere.hpp"
 #include "constants.hpp"
 #include "dynamics.hpp"
+#include "linearize.hpp"
 #include "quaternion.hpp"
 #include "trim.hpp"
 #include "vec3.hpp"
@@ -102,6 +107,39 @@ void testVec3AndQuaternion() {
     EXPECT_NEAR(rightWingDown.z, 1.0, 1e-12);
 }
 
+void testQuaternionGimbalLockFreedom() {
+    using namespace aero;
+
+    // Integrate pure pitch rate q = 1.0 rad/s straight through +90 deg and +180 deg
+    Quaternion q = Quaternion::fromEuler(0.0, 0.0, 0.0);
+    const Vec3 omega{0.0, 1.0, 0.0};
+    const double dt = 0.002;
+    const int steps = static_cast<int>(std::lround(kPi / dt));
+    const double actualTime = steps * dt;
+
+    auto qDot = [&](const Quaternion& cur) {
+        Quaternion omegaQ{0.0, omega.x, omega.y, omega.z};
+        return (cur * omegaQ) * 0.5;
+    };
+
+    for (int i = 0; i < steps; ++i) {
+        Quaternion k1 = qDot(q);
+        Quaternion k2 = qDot((q + k1 * (0.5 * dt)).normalized());
+        Quaternion k3 = qDot((q + k2 * (0.5 * dt)).normalized());
+        Quaternion k4 = qDot((q + k3 * dt).normalized());
+        q = (q + (k1 + k2 * 2.0 + k3 * 2.0 + k4) * (dt / 6.0)).normalized();
+        EXPECT_NEAR(q.norm(), 1.0, 1e-12);
+        EXPECT_TRUE(std::isfinite(q.w) && std::isfinite(q.x) &&
+                    std::isfinite(q.y) && std::isfinite(q.z));
+    }
+
+    // After pitching ~180 deg up, nose (+X body) points along -X inertial
+    Vec3 nose = q.rotateToInertial({1.0, 0.0, 0.0});
+    EXPECT_NEAR(nose.x, std::cos(actualTime), 1e-4);
+    EXPECT_NEAR(nose.y, 0.0, 1e-12);
+    EXPECT_NEAR(nose.z, -std::sin(actualTime), 1e-4);
+}
+
 void testAtmosphereISA() {
     using namespace aero;
 
@@ -179,6 +217,7 @@ void testAircraftParamsValidation() {
     std::string err;
     EXPECT_TRUE(validateAircraftParams(jet, &err));
     EXPECT_TRUE(jet.strips.size() == 20);
+    EXPECT_TRUE(jet.stripCache.size() == 20);
 
     // Verify geometric left/right symmetry across all strips
     double signedAreaMomentY = 0.0;
@@ -187,14 +226,41 @@ void testAircraftParamsValidation() {
     }
     EXPECT_NEAR(signedAreaMomentY, 0.0, 1e-12);
 
-    // Reject invalid configurations
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+    // Reject invalid & NaN configurations
     AircraftParams badMass = jet;
     badMass.mass = 0.0;
     EXPECT_TRUE(!validateAircraftParams(badMass, &err));
 
+    AircraftParams nanMass = jet;
+    nanMass.mass = qnan;
+    EXPECT_TRUE(!validateAircraftParams(nanMass, &err));
+
     AircraftParams badInertia = jet;
     badInertia.ixz = 1e6;
     EXPECT_TRUE(!validateAircraftParams(badInertia, &err));
+
+    AircraftParams badSpool = jet;
+    badSpool.engineSpoolUpTau = 0.0;
+    EXPECT_TRUE(!validateAircraftParams(badSpool, &err));
+
+    AircraftParams badActuator = jet;
+    badActuator.actuatorTau = -0.01;
+    EXPECT_TRUE(!validateAircraftParams(badActuator, &err));
+
+    AircraftParams badOswald = jet;
+    badOswald.strips[0].oswaldEff = 0.0;
+    EXPECT_TRUE(!validateAircraftParams(badOswald, &err));
+
+    AircraftParams badStall = jet;
+    badStall.strips[0].alphaStallPos = -0.2;
+    badStall.strips[0].alphaStallNeg = 0.2;
+    EXPECT_TRUE(!validateAircraftParams(badStall, &err));
+
+    AircraftParams nanStrip = jet;
+    nanStrip.strips[0].cd0 = qnan;
+    EXPECT_TRUE(!validateAircraftParams(nanStrip, &err));
 
     AircraftParams badFrame = jet;
     badFrame.strips[0].upDir = badFrame.strips[0].forwardDir;
@@ -221,22 +287,48 @@ void testBETAerodynamicsPhysics() {
     EXPECT_NEAR(sym.wrench.moment.x, 0.0, 1e-8);
     EXPECT_NEAR(sym.wrench.moment.z, 0.0, 1e-8);
     EXPECT_TRUE(sym.wrench.force.z < 0.0); // Upward lift in FRD (-Z)
+    EXPECT_TRUE(sym.totalLift > 0.0);
     EXPECT_TRUE(sym.totalDrag > 0.0);
+    EXPECT_NEAR(sym.totalSideForce, 0.0, 1e-8);
 
-    // 2. Lift increases with AoA and static pitch stability (dMy/dAlpha < 0)
+    // 2. Signed wind-axis lift at negative AoA
+    double alphaNeg = degToRad(-6.0);
+    Vec3 velNeg{speed * std::cos(alphaNeg), 0.0, speed * std::sin(alphaNeg)};
+    AeroDiagnostics neg = computeAeroBET(velNeg, {0.0, 0.0, 0.0}, atm, neutral, jet);
+    EXPECT_TRUE(neg.totalLift < 0.0);
+
+    // 3. Lift increases with AoA and static pitch stability (dMy/dAlpha < 0)
     double alphaHigh = degToRad(6.0);
     Vec3 velHighAoA{speed * std::cos(alphaHigh), 0.0, speed * std::sin(alphaHigh)};
     AeroDiagnostics highAoA = computeAeroBET(velHighAoA, {0.0, 0.0, 0.0}, atm, neutral, jet);
     EXPECT_TRUE(highAoA.totalLift > sym.totalLift);
     EXPECT_TRUE(highAoA.wrench.moment.y < sym.wrench.moment.y);
 
-    // 3. Weathercock directional stability (+beta -> restoring +Mz)
+    // 4. Weathercock directional stability (+beta -> restoring +Mz) & wind-axis Pythagoras invariant
     double beta = degToRad(5.0);
-    Vec3 velSideslip{speed * std::cos(beta), speed * std::sin(beta), 0.0};
+    Vec3 velSideslip{speed * std::cos(alpha) * std::cos(beta),
+                     speed * std::sin(beta),
+                     speed * std::sin(alpha) * std::cos(beta)};
     AeroDiagnostics ss = computeAeroBET(velSideslip, {0.0, 0.0, 0.0}, atm, neutral, jet);
     EXPECT_TRUE(ss.wrench.moment.z > 0.0);
+    double windNormSq = ss.totalDrag * ss.totalDrag +
+                        ss.totalLift * ss.totalLift +
+                        ss.totalSideForce * ss.totalSideForce;
+    EXPECT_NEAR(std::sqrt(windNormSq), ss.wrench.force.length(), 1e-8);
 
-    // 4. Rotational rate damping in roll, pitch, and yaw
+    // 5. Cached vs uncached strip evaluation must be bit-exact
+    AircraftParams uncached = jet;
+    uncached.stripCache.clear();
+    AeroDiagnostics ssUncached = computeAeroBET(velSideslip, {0.1, -0.2, 0.15}, atm, neutral, uncached);
+    AeroDiagnostics ssCached = computeAeroBET(velSideslip, {0.1, -0.2, 0.15}, atm, neutral, jet);
+    EXPECT_NEAR(ssCached.wrench.force.x, ssUncached.wrench.force.x, 1e-12);
+    EXPECT_NEAR(ssCached.wrench.force.y, ssUncached.wrench.force.y, 1e-12);
+    EXPECT_NEAR(ssCached.wrench.force.z, ssUncached.wrench.force.z, 1e-12);
+    EXPECT_NEAR(ssCached.wrench.moment.x, ssUncached.wrench.moment.x, 1e-12);
+    EXPECT_NEAR(ssCached.wrench.moment.y, ssUncached.wrench.moment.y, 1e-12);
+    EXPECT_NEAR(ssCached.wrench.moment.z, ssUncached.wrench.moment.z, 1e-12);
+
+    // 6. Rotational rate damping in roll, pitch, and yaw
     AeroDiagnostics rollRate = computeAeroBET(velSym, {0.5, 0.0, 0.0}, atm, neutral, jet);
     AeroDiagnostics pitchRate = computeAeroBET(velSym, {0.0, 0.5, 0.0}, atm, neutral, jet);
     AeroDiagnostics yawRate = computeAeroBET(velSym, {0.0, 0.0, 0.5}, atm, neutral, jet);
@@ -244,7 +336,7 @@ void testBETAerodynamicsPhysics() {
     EXPECT_TRUE(pitchRate.wrench.moment.y < sym.wrench.moment.y);
     EXPECT_TRUE(yawRate.wrench.moment.z < 0.0);
 
-    // 5. Control surface polarity
+    // 7. Control surface polarity
     ControlInputs elevDown = neutral;
     elevDown.elevator = degToRad(5.0);
     AeroDiagnostics dElev = computeAeroBET(velSym, {0.0, 0.0, 0.0}, atm, elevDown, jet);
@@ -261,48 +353,143 @@ void testBETAerodynamicsPhysics() {
     EXPECT_TRUE(dRud.wrench.moment.z < 0.0); // +TE left -> nose left (-Mz)
 }
 
-void testTrimSolverAcrossEnvelope() {
+void testWindInvariance() {
+    using namespace aero;
+
+    AircraftParams jet = AircraftParams::makeSupersonicTrainer();
+    const double alt = 9000.0;
+    const double mach = 0.75;
+    TrimResult trim = solveLongitudinalTrim(alt, mach, jet);
+    EXPECT_TRUE(trim.converged);
+
+    RigidBodyState still = makeTrimmedState(alt, mach, trim, jet);
+    ControlInputs ctrl{trim.throttle, trim.elevator, 0.0, 0.0};
+    StateDeriv dStill = computeDerivatives(still, ctrl, jet, {0.0, 0.0, 0.0});
+
+    // Shift ground velocity by constant windNED; aerodynamic & rotational derivatives are invariant
+    Vec3 windNED{12.0, -18.0, 4.0};
+    RigidBodyState windy = still;
+    windy.velBody = still.velBody + still.orientation.rotateToBody(windNED);
+    StateDeriv dWindy = computeDerivatives(windy, ctrl, jet, windNED);
+
+    EXPECT_NEAR(dWindy.dVelBody.x, dStill.dVelBody.x, 1e-10);
+    EXPECT_NEAR(dWindy.dVelBody.y, dStill.dVelBody.y, 1e-10);
+    EXPECT_NEAR(dWindy.dVelBody.z, dStill.dVelBody.z, 1e-10);
+    EXPECT_NEAR(dWindy.dOmegaBody.x, dStill.dOmegaBody.x, 1e-10);
+    EXPECT_NEAR(dWindy.dOmegaBody.y, dStill.dOmegaBody.y, 1e-10);
+    EXPECT_NEAR(dWindy.dOmegaBody.z, dStill.dOmegaBody.z, 1e-10);
+    EXPECT_NEAR(dWindy.dPosNED.x - dStill.dPosNED.x, windNED.x, 1e-10);
+    EXPECT_NEAR(dWindy.dPosNED.y - dStill.dPosNED.y, windNED.y, 1e-10);
+    EXPECT_NEAR(dWindy.dPosNED.z - dStill.dPosNED.z, windNED.z, 1e-10);
+}
+
+void testMachTuckAndPostStall() {
+    using namespace aero;
+
+    AircraftParams jet = AircraftParams::makeSupersonicTrainer();
+    Atmosphere atmSub = sampleAtmosphere(9000.0);
+    const double speedSub = 0.70 * atmSub.speedOfSound;
+    const double qTarget = 0.5 * atmSub.density * speedSub * speedSub;
+
+    // Match dynamic pressure qBar at supersonic Mach 1.35 by adjusting density
+    Atmosphere atmSup = atmSub;
+    const double speedSup = 1.35 * atmSup.speedOfSound;
+    atmSup.density = 2.0 * qTarget / (speedSup * speedSup);
+
+    const double alpha = degToRad(3.0);
+    Vec3 velSub{speedSub * std::cos(alpha), 0.0, speedSub * std::sin(alpha)};
+    Vec3 velSup{speedSup * std::cos(alpha), 0.0, speedSup * std::sin(alpha)};
+    ControlInputs neutral{};
+
+    AeroDiagnostics sub = computeAeroBET(velSub, {0.0, 0.0, 0.0}, atmSub, neutral, jet);
+    AeroDiagnostics sup = computeAeroBET(velSup, {0.0, 0.0, 0.0}, atmSup, neutral, jet);
+    // Aft AC shift (25% -> 50% chord) creates a nose-down Mach-tuck moment
+    EXPECT_TRUE(sup.wrench.moment.y < sub.wrench.moment.y);
+
+    // Post-stall flat-plate blend at 45 deg and 90 deg AoA
+    const double a45 = degToRad(45.0);
+    const double a90 = degToRad(90.0);
+    Vec3 vel45{speedSub * std::cos(a45), 0.0, speedSub * std::sin(a45)};
+    Vec3 vel90{speedSub * std::cos(a90), 0.0, speedSub * std::sin(a90)};
+    AeroDiagnostics stall45 = computeAeroBET(vel45, {0.0, 0.0, 0.0}, atmSub, neutral, jet);
+    AeroDiagnostics stall90 = computeAeroBET(vel90, {0.0, 0.0, 0.0}, atmSub, neutral, jet);
+    EXPECT_TRUE(stall45.avgStallWeight > 0.70);
+    EXPECT_TRUE(stall90.avgStallWeight > 0.70);
+    EXPECT_TRUE(stall90.totalDrag > stall45.totalDrag);
+    EXPECT_TRUE(std::abs(stall90.totalLift) < 0.25 * stall45.totalLift);
+}
+
+void testActuatorLagAndDownwash() {
+    using namespace aero;
+
+    AircraftParams jet = AircraftParams::makeSupersonicTrainer();
+    const double alt = 9000.0;
+    const double mach = 0.75;
+    TrimResult trim = solveLongitudinalTrim(alt, mach, jet);
+    EXPECT_TRUE(trim.converged);
+
+    // Step command of -20 deg elevator tests rate-limit slew clamping
+    RigidBodyState s = makeTrimmedState(alt, mach, trim, jet);
+    ControlInputs stepCmd{trim.throttle, degToRad(-20.0), 0.0, 0.0};
+    StateDeriv d = computeDerivatives(s, stepCmd, jet);
+    EXPECT_NEAR(std::abs(d.dElevatorPos), jet.maxActuatorRateRadPerSec, 1e-12);
+
+    // Verify tail downwash lowers tail lift at positive AoA (producing pitch-up delta My > 0)
+    Atmosphere atm = sampleAtmosphere(alt);
+    double speed = mach * atm.speedOfSound;
+    double alpha = degToRad(4.0);
+    Vec3 vel{speed * std::cos(alpha), 0.0, speed * std::sin(alpha)};
+    ControlInputs neutral{};
+    double eps = computeSteadyDownwashRad(vel, atm, jet);
+    EXPECT_TRUE(eps > 0.0);
+    AeroDiagnostics noWash = computeAeroBET(vel, {0.0, 0.0, 0.0}, atm, neutral, jet, 0.0);
+    AeroDiagnostics withWash = computeAeroBET(vel, {0.0, 0.0, 0.0}, atm, neutral, jet, eps);
+    EXPECT_TRUE(withWash.wrench.moment.y > noWash.wrench.moment.y);
+}
+
+void testTrimDampedAndClimb() {
     using namespace aero;
 
     AircraftParams jet = AircraftParams::makeSupersonicTrainer();
     struct FlightPoint {
         double alt;
         double mach;
+        double gammaDeg;
     };
     const FlightPoint points[] = {
-        { 1000.0, 0.45 },
-        { 9000.0, 0.75 },
-        { 11000.0, 1.25 }
+        { 1000.0, 0.45,  0.0 },
+        { 9000.0, 0.75,  0.0 },
+        { 9000.0, 0.98,  0.0 },
+        {11000.0, 1.35,  0.0 },
+        { 6000.0, 0.70,  5.0 },
+        { 6000.0, 0.70, -5.0 }
     };
 
     for (const auto& pt : points) {
-        TrimResult trim = solveLongitudinalTrim(pt.alt, pt.mach, jet);
+        TrimResult trim = solveLongitudinalTrim(pt.alt, pt.mach, jet, degToRad(pt.gammaDeg));
         EXPECT_TRUE(trim.converged);
         EXPECT_TRUE(trim.maxResidual < 1e-10);
         EXPECT_TRUE(trim.throttle > 0.0 && trim.throttle <= 1.0);
         EXPECT_TRUE(trim.alpha > degToRad(-5.0) && trim.alpha < degToRad(12.0));
+        EXPECT_NEAR(trim.pitch, trim.alpha + degToRad(pt.gammaDeg), 1e-12);
     }
+
+    // Low-altitude Mach 2.0 point exceeds available thrust and reports diagnostic status
+    TrimResult impossible = solveLongitudinalTrim(2000.0, 2.00, jet);
+    EXPECT_TRUE(!impossible.converged);
+    EXPECT_TRUE(impossible.status.find("thrust saturated") != std::string::npos);
 }
 
-void testRK4TrimHoldAndEngineSpool() {
+void testRK4TrimHoldSpoolAndConvergence() {
     using namespace aero;
 
     AircraftParams jet = AircraftParams::makeSupersonicTrainer();
     const double alt = 9000.0;
     const double mach = 0.75;
-    Atmosphere atm = sampleAtmosphere(alt);
-    double speed = mach * atm.speedOfSound;
-
     TrimResult trim = solveLongitudinalTrim(alt, mach, jet);
     EXPECT_TRUE(trim.converged);
 
-    RigidBodyState s;
-    s.posNED = {0.0, 0.0, -alt};
-    s.orientation = Quaternion::fromEuler(0.0, trim.alpha, 0.0);
-    s.velBody = {speed * std::cos(trim.alpha), 0.0, speed * std::sin(trim.alpha)};
-    s.omegaBody = {0.0, 0.0, 0.0};
-    s.engineThrottle = trim.throttle;
-
+    RigidBodyState s = makeTrimmedState(alt, mach, trim, jet);
     ControlInputs ctrl{trim.throttle, trim.elevator, 0.0, 0.0};
     const double dt = 0.005;
     for (int i = 0; i < 1000; ++i) { // 5.0 seconds
@@ -327,18 +514,102 @@ void testRK4TrimHoldAndEngineSpool() {
     }
     double expectedThrottle = 1.0 - (1.0 - 0.2) * std::exp(-1.0);
     EXPECT_NEAR(spoolState.engineThrottle, expectedThrottle, 1e-3);
+
+    // RK4 4th-order convergence rate test on a perturbed trajectory
+    auto integrate = [&](double stepDt) {
+        RigidBodyState x = makeTrimmedState(alt, mach, trim, jet);
+        ControlInputs c{trim.throttle, trim.elevator - degToRad(3.0), degToRad(1.5), 0.0};
+        const int n = static_cast<int>(std::lround(0.4 / stepDt));
+        for (int i = 0; i < n; ++i) x = stepRK4(x, c, jet, stepDt);
+        return x;
+    };
+    RigidBodyState ref = integrate(0.0025);
+    RigidBodyState coarse = integrate(0.04);
+    RigidBodyState medium = integrate(0.02);
+    double errCoarse = (coarse.velBody - ref.velBody).length() + (coarse.omegaBody - ref.omegaBody).length();
+    double errMedium = (medium.velBody - ref.velBody).length() + (medium.omegaBody - ref.omegaBody).length();
+    EXPECT_TRUE(errMedium > 0.0);
+    EXPECT_TRUE((errCoarse / errMedium) > 12.0);
+}
+
+void testEigenSolverAndFlightModes() {
+    using namespace aero;
+
+    // Known block-diagonal 4x4 matrix: eigenvalues {-1 +/- 2i, -3, -0.5}
+    std::array<std::array<double, 4>, 4> A{{
+        {{-1.0,  2.0,  0.0,  0.0}},
+        {{-2.0, -1.0,  0.0,  0.0}},
+        {{ 0.0,  0.0, -3.0,  0.0}},
+        {{ 0.0,  0.0,  0.0, -0.5}}
+    }};
+    auto eigs = computeEigenvalues4x4(A);
+    EXPECT_TRUE(eigs.size() == 4);
+    const std::vector<std::complex<double>> expected{
+        {-1.0, 2.0}, {-1.0, -2.0}, {-3.0, 0.0}, {-0.5, 0.0}
+    };
+    for (const auto& target : expected) {
+        bool found = false;
+        for (const auto& actual : eigs) {
+            if (std::abs(actual - target) < 1e-10) {
+                found = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(found);
+    }
+
+    // Linearize supersonic trainer at cruise and verify classical flight-dynamics modes
+    AircraftParams jet = AircraftParams::makeSupersonicTrainer();
+    TrimResult trim = solveLongitudinalTrim(9000.0, 0.75, jet);
+    EXPECT_TRUE(trim.converged);
+    LinearModel lin = linearizeAndAnalyze(9000.0, 0.75, trim, jet);
+
+    bool hasShortPeriod = false;
+    bool hasPhugoid = false;
+    double wnSP = 0.0;
+    double wnPH = 0.0;
+    for (const EigenMode& m : lin.longitudinalModes) {
+        if (m.name == "Short Period") {
+            hasShortPeriod = true;
+            wnSP = m.omegaN;
+            EXPECT_TRUE(m.isStable && m.isOscillatory);
+        } else if (m.name == "Phugoid") {
+            hasPhugoid = true;
+            wnPH = m.omegaN;
+            EXPECT_TRUE(m.isOscillatory);
+        }
+    }
+    EXPECT_TRUE(hasShortPeriod && hasPhugoid && wnSP > wnPH * 5.0);
+
+    bool hasDutchRoll = false;
+    bool hasRollSub = false;
+    for (const EigenMode& m : lin.lateralModes) {
+        if (m.name == "Dutch Roll") {
+            hasDutchRoll = true;
+            EXPECT_TRUE(m.isStable && m.isOscillatory);
+        } else if (m.name == "Roll Subsidence") {
+            hasRollSub = true;
+            EXPECT_TRUE(m.isStable && !m.isOscillatory);
+        }
+    }
+    EXPECT_TRUE(hasDutchRoll && hasRollSub);
 }
 
 } // namespace
 
 int main() {
     runTest("Vec3AndQuaternion", testVec3AndQuaternion);
+    runTest("QuaternionGimbalLockFreedom", testQuaternionGimbalLockFreedom);
     runTest("AtmosphereISA", testAtmosphereISA);
     runTest("CompressibleAeroHelpers", testCompressibleAeroHelpers);
     runTest("AircraftParamsValidation", testAircraftParamsValidation);
     runTest("BETAerodynamicsPhysics", testBETAerodynamicsPhysics);
-    runTest("TrimSolverAcrossEnvelope", testTrimSolverAcrossEnvelope);
-    runTest("RK4TrimHoldAndEngineSpool", testRK4TrimHoldAndEngineSpool);
+    runTest("WindInvariance", testWindInvariance);
+    runTest("MachTuckAndPostStall", testMachTuckAndPostStall);
+    runTest("ActuatorLagAndDownwash", testActuatorLagAndDownwash);
+    runTest("TrimDampedAndClimb", testTrimDampedAndClimb);
+    runTest("RK4TrimHoldSpoolAndConvergence", testRK4TrimHoldSpoolAndConvergence);
+    runTest("EigenSolverAndFlightModes", testEigenSolverAndFlightModes);
 
     std::cout << "\nSummary: " << (gTestsRun - gTestsFailed) << "/" << gTestsRun << " tests passed.\n";
     return (gTestsFailed == 0) ? 0 : 1;

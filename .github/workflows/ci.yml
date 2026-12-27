@@ -11,7 +11,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        include:
+          - os: ubuntu-latest
+            name: linux-gcc
+            cxx: g++
+          - os: ubuntu-latest
+            name: linux-clang
+            cxx: clang++
+          - os: windows-latest
+            name: windows-msvc
+            cxx: ""
 
     runs-on: ${{ matrix.os }}
 
@@ -19,8 +28,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure CMake
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure CMake (Linux)
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DAERO_WERROR=ON
+
+      - name: Configure CMake (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAERO_WERROR=ON
 
       - name: Build
         run: cmake --build build --config Release
@@ -30,8 +44,30 @@ jobs:
 
       - name: Run CLI smoke test (Linux)
         if: runner.os == 'Linux'
-        run: ./build/airplane_sim --duration 5 --csv build/smoke.csv --quiet
+        run: ./build/airplane_sim --duration 5 --analyze --wind-e 15 --gust-amp 5 --csv build/smoke.csv --quiet
 
       - name: Run CLI smoke test (Windows)
         if: runner.os == 'Windows'
-        run: .\build\Release\airplane_sim.exe --duration 5 --csv build\smoke.csv --quiet
+        run: .\build\Release\airplane_sim.exe --duration 5 --analyze --wind-e 15 --gust-amp 5 --csv build\smoke.csv --quiet
+
+  linux-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (ASan + UBSan)
+        run: >
+          cmake -S . -B build-san
+          -DCMAKE_BUILD_TYPE=Debug
+          -DAERO_WERROR=ON
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+
+      - name: Build
+        run: cmake --build build-san
+
+      - name: Run unit tests under ASan/UBSan
+        run: ctest --test-dir build-san --output-on-failure
+
+      - name: Run CLI smoke test under ASan/UBSan
+        run: ./build-san/airplane_sim --duration 5 --analyze --wind-e 15 --gust-amp 5 --csv build-san/smoke.csv --quiet

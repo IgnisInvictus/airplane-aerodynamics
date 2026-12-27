@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "atmosphere.hpp"
+#include "constants.hpp"
 #include "vec3.hpp"
 
 namespace aero {
@@ -48,6 +49,16 @@ struct AeroStrip {
     double elevatorGain = 0.0;
     double aileronGain = 0.0;
     double rudderGain = 0.0;
+
+    // Fraction of wing downwash angle seen at this strip (0 for wing/fin, >0 for tail)
+    double downwashFactor = 0.0;
+};
+
+struct AeroStripCache {
+    Vec3 spanAxis;
+    double cosSweep = 1.0;
+    double sinSweep = 0.0;
+    double kInducedSub = 0.0;
 };
 
 struct AircraftParams {
@@ -64,15 +75,28 @@ struct AircraftParams {
     double engineSpoolUpTau = 2.0;   // Spool-up lag time constant [s] (~4-6 s idle to full AB)
     double engineSpoolDownTau = 1.2; // Spool-down lag time constant [s]
 
+    // Control Surface Actuator Dynamics (first-order lag + slew-rate limit)
+    double actuatorTau = 0.05;                           // [s]
+    double maxActuatorRateRadPerSec = degToRad(60.0);    // [rad/s]
+
     // Fuselage / Parasitic Body Aerodynamics (area-ruled supersonic fuselage)
     double fuselageRefArea = 1.55;      // Max fuselage cross-sectional area [m^2]
     double fuselageLength = 14.0;       // Fuselage length [m]
     double fuselageCd0 = 0.09;          // Subsonic fuselage zero-lift drag (ref: fuselageRefArea)
     double fuselageWaveCdPeak = 0.11;   // Peak area-ruled transonic body wave drag
     double fuselageCrossflowCd = 0.70;  // Slender-body crossflow drag coeff at high alpha/beta
+    double fuselageMomentArmX = 1.8;    // Munk slender-body destabilizing moment arm ahead of CG [m]
+
+    // Wing-on-tail wake geometry
+    double tailMomentArmX = 4.65;       // Distance aft of wing AC for wake lag tau = l_t / V [m]
+    double mainWingAspectRatio = 3.8;   // Reference wing aspect ratio
 
     // Discretized aerodynamic strips (Left/Right Wing, Left/Right Stabilator, Vertical Fin)
     std::vector<AeroStrip> strips;
+    std::vector<AeroStripCache> stripCache;
+
+    // Precompute invariant per-strip geometry & induced-drag constants
+    void buildStripCache();
 
     // Build a symmetric T-38 / F-5-like supersonic aircraft discretized into BET strips
     static AircraftParams makeSupersonicTrainer();
@@ -93,9 +117,11 @@ struct Wrench {
 struct AeroDiagnostics {
     Wrench wrench;
     double mach = 0.0;
-    double totalLift = 0.0;
-    double totalDrag = 0.0;
-    double totalWaveDrag = 0.0;
+    double dynamicPressure = 0.0; // [Pa]
+    double totalLift = 0.0;       // [N] signed wind-axis lift (+ upward)
+    double totalDrag = 0.0;       // [N] wind-axis drag (+ aft)
+    double totalSideForce = 0.0;  // [N] signed wind-axis side force (+ right)
+    double totalWaveDrag = 0.0;   // [N]
     double avgStallWeight = 0.0;
 };
 
@@ -103,6 +129,10 @@ struct AeroDiagnostics {
 // Validation & BET + Compressible Supersonic Aerodynamics Solver
 // ============================================================================
 bool validateAircraftParams(const AircraftParams& p, std::string* errorOut = nullptr);
+
+double computeSteadyDownwashRad(const Vec3& velAirBody,
+                                const Atmosphere& atm,
+                                const AircraftParams& p);
 
 Wrench computeFuselageWrenchBody(const Vec3& velAirBody,
                                  const Atmosphere& atm,
@@ -113,6 +143,7 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
                                const Vec3& omegaBody,
                                const Atmosphere& atm,
                                const ControlInputs& ctrl,
-                               const AircraftParams& p);
+                               const AircraftParams& p,
+                               double tailDownwashRad = 0.0);
 
 } // namespace aero

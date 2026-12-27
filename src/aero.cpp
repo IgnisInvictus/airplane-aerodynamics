@@ -33,6 +33,19 @@ double sigmoid(double x) {
     return 1.0 / (1.0 + std::exp(-clamped));
 }
 
+bool isFiniteVec3(const Vec3& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+AeroStripCache makeStripCacheEntry(const AeroStrip& s) {
+    AeroStripCache c;
+    c.spanAxis = s.forwardDir.cross(s.upDir).normalized();
+    c.cosSweep = std::max(0.3, std::cos(s.sweepRad));
+    c.sinSweep = std::sin(s.sweepRad);
+    c.kInducedSub = 1.0 / (kPi * s.aspectRatio * s.oswaldEff);
+    return c;
+}
+
 } // namespace
 
 // ============================================================================
@@ -237,6 +250,7 @@ AircraftParams AircraftParams::makeSupersonicTrainer() {
             s.alphaStallNeg = degToRad(-15.0);
             s.stallBlendRate = 38.0;
             s.elevatorGain = 1.0; // All-moving stabilator (+TE down -> +alpha -> nose down)
+            s.downwashFactor = 0.35; // Wing downwash attenuation at horizontal stabilator
             p.strips.push_back(s);
         }
     }
@@ -285,6 +299,8 @@ AircraftParams AircraftParams::makeSupersonicTrainer() {
         p.strips.push_back(s);
     }
 
+    p.buildStripCache();
+
     std::string validationError;
     if (!validateAircraftParams(p, &validationError)) {
         throw std::logic_error("Invalid supersonic trainer configuration: " + validationError);
@@ -293,11 +309,31 @@ AircraftParams AircraftParams::makeSupersonicTrainer() {
     return p;
 }
 
+void AircraftParams::buildStripCache() {
+    stripCache.clear();
+    stripCache.reserve(strips.size());
+    for (const AeroStrip& s : strips) {
+        stripCache.push_back(makeStripCacheEntry(s));
+    }
+}
+
 bool validateAircraftParams(const AircraftParams& p, std::string* errorOut) {
     auto fail = [&](const std::string& msg) {
         if (errorOut != nullptr) *errorOut = msg;
         return false;
     };
+
+    if (!std::isfinite(p.mass) || !std::isfinite(p.ixx) || !std::isfinite(p.iyy) ||
+        !std::isfinite(p.izz) || !std::isfinite(p.ixz) ||
+        !std::isfinite(p.maxThrustSL) || !std::isfinite(p.thrustOffsetZ) ||
+        !std::isfinite(p.engineSpoolUpTau) || !std::isfinite(p.engineSpoolDownTau) ||
+        !std::isfinite(p.actuatorTau) || !std::isfinite(p.maxActuatorRateRadPerSec) ||
+        !std::isfinite(p.fuselageRefArea) || !std::isfinite(p.fuselageLength) ||
+        !std::isfinite(p.fuselageCd0) || !std::isfinite(p.fuselageWaveCdPeak) ||
+        !std::isfinite(p.fuselageCrossflowCd) || !std::isfinite(p.fuselageMomentArmX) ||
+        !std::isfinite(p.tailMomentArmX) || !std::isfinite(p.mainWingAspectRatio)) {
+        return fail("AircraftParams contains non-finite (NaN/Inf) value.");
+    }
 
     if (p.mass <= 0.0 || p.ixx <= 0.0 || p.iyy <= 0.0 || p.izz <= 0.0) {
         return fail("Mass and principal moments of inertia must be strictly positive.");
@@ -305,15 +341,52 @@ bool validateAircraftParams(const AircraftParams& p, std::string* errorOut) {
     if (p.ixx * p.izz - p.ixz * p.ixz <= 0.0) {
         return fail("Inertia tensor is not positive definite (Ixx*Izz - Ixz^2 <= 0).");
     }
+    if (p.maxThrustSL < 0.0 || p.engineSpoolUpTau <= 0.0 || p.engineSpoolDownTau <= 0.0) {
+        return fail("Propulsion maxThrustSL must be non-negative and spool time constants strictly positive.");
+    }
+    if (p.actuatorTau <= 0.0 || p.maxActuatorRateRadPerSec <= 0.0) {
+        return fail("Actuator time constant and rate limit must be strictly positive.");
+    }
+    if (p.fuselageRefArea < 0.0 || p.fuselageLength < 0.0 || p.fuselageCd0 < 0.0 ||
+        p.fuselageWaveCdPeak < 0.0 || p.fuselageCrossflowCd < 0.0) {
+        return fail("Fuselage area, length, and drag coefficients must be non-negative.");
+    }
+    if (p.tailMomentArmX <= 0.0 || p.mainWingAspectRatio <= 0.0) {
+        return fail("tailMomentArmX and mainWingAspectRatio must be strictly positive.");
+    }
     if (p.strips.empty()) {
         return fail("Aircraft must define at least one aerodynamic strip.");
     }
 
     for (std::size_t idx = 0; idx < p.strips.size(); ++idx) {
         const AeroStrip& s = p.strips[idx];
-        if (s.area <= 0.0 || s.chord <= 0.0 || s.aspectRatio <= 0.0) {
+        if (!isFiniteVec3(s.posACSubsonic) || !isFiniteVec3(s.forwardDir) || !isFiniteVec3(s.upDir) ||
+            !std::isfinite(s.area) || !std::isfinite(s.chord) || !std::isfinite(s.aspectRatio) ||
+            !std::isfinite(s.oswaldEff) || !std::isfinite(s.thicknessRatio) ||
+            !std::isfinite(s.sweepRad) || !std::isfinite(s.sweepHalfChordRad) ||
+            !std::isfinite(s.sweepSign) || !std::isfinite(s.cl0) || !std::isfinite(s.cm0) ||
+            !std::isfinite(s.cd0) || !std::isfinite(s.cn90) || !std::isfinite(s.alphaStallPos) ||
+            !std::isfinite(s.alphaStallNeg) || !std::isfinite(s.stallBlendRate) ||
+            !std::isfinite(s.elevatorGain) || !std::isfinite(s.aileronGain) ||
+            !std::isfinite(s.rudderGain) || !std::isfinite(s.downwashFactor)) {
             std::ostringstream oss;
-            oss << "AeroStrip[" << idx << "] has non-positive area, chord, or aspectRatio.";
+            oss << "AeroStrip[" << idx << "] contains non-finite (NaN/Inf) value.";
+            return fail(oss.str());
+        }
+        if (s.area <= 0.0 || s.chord <= 0.0 || s.aspectRatio <= 0.0 || s.oswaldEff <= 0.0) {
+            std::ostringstream oss;
+            oss << "AeroStrip[" << idx << "] has non-positive area, chord, aspectRatio, or oswaldEff.";
+            return fail(oss.str());
+        }
+        if (s.thicknessRatio < 0.0 || s.cd0 < 0.0 || s.cn90 < 0.0 ||
+            s.stallBlendRate <= 0.0 || s.downwashFactor < 0.0) {
+            std::ostringstream oss;
+            oss << "AeroStrip[" << idx << "] has invalid thickness/drag/stall/downwash parameter.";
+            return fail(oss.str());
+        }
+        if (s.alphaStallPos <= s.alphaStallNeg) {
+            std::ostringstream oss;
+            oss << "AeroStrip[" << idx << "] must satisfy alphaStallPos > alphaStallNeg.";
             return fail(oss.str());
         }
         double orthoErr = std::abs(s.forwardDir.dot(s.upDir));
@@ -332,6 +405,21 @@ bool validateAircraftParams(const AircraftParams& p, std::string* errorOut) {
     return true;
 }
 
+double computeSteadyDownwashRad(const Vec3& velAirBody,
+                                const Atmosphere& atm,
+                                const AircraftParams& p) {
+    (void)p;
+    double speed = velAirBody.length();
+    if (speed < 0.01 || atm.speedOfSound <= 0.0) return 0.0;
+
+    double alpha = std::atan2(velAirBody.z, velAirBody.x);
+    double mach = speed / atm.speedOfSound;
+    // Downwash weakens slightly in supersonic flow as the wing Mach cone narrows
+    double machRelief = 1.0 - 0.35 * smoothstep(0.90, 1.30, mach);
+    double stallFade = std::cos(std::clamp(alpha, -0.5 * kPi, 0.5 * kPi));
+    return alpha * machRelief * stallFade;
+}
+
 // ============================================================================
 // BET + Compressible Supersonic Aerodynamics Solver
 // ============================================================================
@@ -340,7 +428,7 @@ Wrench computeFuselageWrenchBody(const Vec3& velAirBody,
                                  const AircraftParams& p,
                                  double& outWaveDragForce) {
     double speed = velAirBody.length();
-    if (speed < 0.01) {
+    if (speed < 0.01 || atm.speedOfSound <= 0.0 || atm.density < 0.0) {
         outWaveDragForce = 0.0;
         return {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
     }
@@ -389,24 +477,32 @@ Wrench computeFuselageWrenchBody(const Vec3& velAirBody,
         forceBody.z -= crossDrag * velAirBody.z;
     }
 
-    return {forceBody, {0.0, 0.0, 0.0}};
+    // Munk slender-body destabilizing pitch/yaw couple (pure moment, zero net inviscid force)
+    Vec3 vPerp{0.0, velAirBody.y, velAirBody.z};
+    Vec3 fSlender = -vPerp * (atm.density * p.fuselageRefArea * velAirBody.x);
+    Vec3 rCp{p.fuselageMomentArmX, 0.0, 0.0};
+    Vec3 momentBody = rCp.cross(fSlender);
+
+    return {forceBody, momentBody};
 }
 
 AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
                                const Vec3& omegaBody,
                                const Atmosphere& atm,
                                const ControlInputs& ctrl,
-                               const AircraftParams& p) {
+                               const AircraftParams& p,
+                               double tailDownwashRad) {
     AeroDiagnostics diag;
     double cgSpeed = velAirBody.length();
-    if (cgSpeed < 0.01) return diag;
+    if (cgSpeed < 0.01 || atm.speedOfSound <= 0.0 || atm.density < 0.0) return diag;
     diag.mach = cgSpeed / atm.speedOfSound;
+    diag.dynamicPressure = 0.5 * atm.density * cgSpeed * cgSpeed;
 
     double de = std::clamp(ctrl.elevator, degToRad(-25.0), degToRad(25.0));
     double da = std::clamp(ctrl.aileron,  degToRad(-25.0), degToRad(25.0));
     double dr = std::clamp(ctrl.rudder,   degToRad(-25.0), degToRad(25.0));
 
-    // 1. Fuselage parasitic, wave, and crossflow drag
+    // 1. Fuselage parasitic, wave, crossflow drag, and Munk destabilizing moment
     double bodyWaveDrag = 0.0;
     Wrench bodyWrench = computeFuselageWrenchBody(velAirBody, atm, p, bodyWaveDrag);
     diag.wrench.force += bodyWrench.force;
@@ -416,8 +512,12 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
     // 2. Blade Element Integration over every discrete lifting-surface strip
     double totalStripArea = 0.0;
     double weightedStall = 0.0;
+    const bool useCache = (p.stripCache.size() == p.strips.size());
 
-    for (const AeroStrip& s : p.strips) {
+    for (std::size_t idx = 0; idx < p.strips.size(); ++idx) {
+        const AeroStrip& s = p.strips[idx];
+        const AeroStripCache cache = useCache ? p.stripCache[idx] : makeStripCacheEntry(s);
+
         // Estimate local Mach at subsonic AC first to evaluate AC Mach-tuck shift
         Vec3 vLocalInit = velAirBody + omegaBody.cross(s.posACSubsonic);
         double localSpeedInit = vLocalInit.length();
@@ -450,7 +550,7 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
         double ctrlMachScale = 1.0 - 0.25 * smoothstep(0.95, 1.40, localMach);
         double deltaAlphaCtrl = (s.elevatorGain * de + s.aileronGain * da + s.rudderGain * dr)
                               * ctrlMachScale;
-        double alphaEff = alphaGeom + deltaAlphaCtrl;
+        double alphaEff = alphaGeom - s.downwashFactor * tailDownwashRad + deltaAlphaCtrl;
 
         // Compressible lift-curve slope across Subsonic (DATCOM half-chord sweep) / Transonic / Supersonic
         double clAlphaComp = compressibleLiftSlope(localMach, s.aspectRatio, s.sweepHalfChordRad);
@@ -467,9 +567,8 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
         double clAttached = s.cl0 + clAlphaComp * alphaEff;
         double supBlend = smoothstep(0.95, 1.20, localMach);
 
-        double kInducedSub = 1.0 / (kPi * s.aspectRatio * s.oswaldEff);
         double kInducedSup = 1.0 / std::max(0.5, clAlphaComp); // Loss of LE suction in supersonic flow
-        double kInduced = (1.0 - supBlend) * kInducedSub + supBlend * kInducedSup;
+        double kInduced = (1.0 - supBlend) * cache.kInducedSub + supBlend * kInducedSup;
         double cdAttached = s.cd0 + (clAttached * clAttached) * kInduced;
 
         // Post-stall separated flat-plate lift & drag
@@ -486,9 +585,6 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
         double cdWave = computeStripWaveDrag(localMach, s.sweepRad, s.thicknessRatio, std::abs(cl));
         double cd = cdBase + cdWave;
 
-        // Strip span axis (forwardDir x upDir -> +Y for horizontal wing, -Z for vertical fin)
-        Vec3 spanAxis = s.forwardDir.cross(s.upDir).normalized();
-
         // Effective dynamic pressure with simple-sweep sideslip coupling (Cl_beta):
         // Flow normal to the swept quarter-chord line is v_n = vf*cos(L) + sweepSign*vs*sin(L).
         // Under Jones simple sweep theory, lift scales as cos(L - sweepSign*beta)/cos(L) =
@@ -496,12 +592,10 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
         // At beta = 0 (vs = 0), this reduces identically to q_plane = 0.5*rho*(vf^2 + vd^2).
         double vEffSq = vPlaneSq;
         if (s.sweepSign != 0.0 && s.sweepRad != 0.0) {
-            double vSpanSigned = vLocal.dot(spanAxis);
+            double vSpanSigned = vLocal.dot(cache.spanAxis);
             double vPlan = std::hypot(vf, vSpanSigned);
-            double cosSweep = std::max(0.3, std::cos(s.sweepRad));
-            double sinSweep = std::sin(s.sweepRad);
-            double vNormalLE = vf * cosSweep + s.sweepSign * vSpanSigned * sinSweep;
-            vEffSq = (vPlan * std::abs(vNormalLE) / cosSweep) + vd * vd;
+            double vNormalLE = vf * cache.cosSweep + s.sweepSign * vSpanSigned * cache.sinSweep;
+            vEffSq = (vPlan * std::abs(vNormalLE) / cache.cosSweep) + vd * vd;
         }
         double qPlane = 0.5 * atm.density * vEffSq;
         double qS = qPlane * s.area;
@@ -523,7 +617,7 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
         }
 
         // Local camber pitching moment about strip AC (axis = forwardDir x upDir -> +Y for horizontal wing)
-        Vec3 momentAC = spanAxis * (qS * s.chord * s.cm0 * (1.0 - wStall));
+        Vec3 momentAC = cache.spanAxis * (qS * s.chord * s.cm0 * (1.0 - wStall));
 
         // Accumulate total wrench about CG: M += r x F + M_ac
         diag.wrench.force += forceStrip;
@@ -537,11 +631,17 @@ AeroDiagnostics computeAeroBET(const Vec3& velAirBody,
         diag.avgStallWeight = weightedStall / totalStripArea;
     }
 
-    // Resolve total aerodynamic force into CG-wind Drag and Lift for telemetry
+    // Resolve total aerodynamic force into signed orthogonal wind-axis Drag, Lift, and Side Force
     Vec3 vHat = velAirBody / cgSpeed;
+    double vXZ = std::hypot(velAirBody.x, velAirBody.z);
+    Vec3 liftDir = (vXZ > 1e-9)
+        ? Vec3{velAirBody.z / vXZ, 0.0, -velAirBody.x / vXZ}
+        : Vec3{0.0, 0.0, -1.0};
+    Vec3 sideDir = vHat.cross(liftDir);
+
     diag.totalDrag = -diag.wrench.force.dot(vHat);
-    Vec3 liftVec = diag.wrench.force + vHat * diag.totalDrag;
-    diag.totalLift = liftVec.length();
+    diag.totalLift = diag.wrench.force.dot(liftDir);
+    diag.totalSideForce = diag.wrench.force.dot(sideDir);
 
     return diag;
 }
