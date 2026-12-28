@@ -1,14 +1,14 @@
-# Airplane Aerodynamics — 6-DOF Compressible Flight Simulator (C++17)
+# Airplane Aerodynamics: 6-DOF Compressible Flight Simulator (C++17)
 
-A dependency-free **C++17 6-DOF rigid-body flight simulator** modeling a light supersonic fighter/trainer (T-38 / F-5 class) across **subsonic, transonic, supersonic, and post-stall** regimes using **Blade Element Theory (BET)**, quaternions, RK4 integration, a 7-layer US Standard Atmosphere, a damped Newton-Raphson trim solver, and a linearized flight-dynamics eigenmode analyzer.
+A dependency-free C++17 6-DOF rigid-body flight simulator for a light supersonic fighter/trainer (T-38 / F-5 class). It covers subsonic, transonic, supersonic, and post-stall flight using Blade Element Theory (BET), quaternions, RK4 integration, a 7-layer US Standard Atmosphere, a damped Newton-Raphson trim solver, and a linearized flight-dynamics eigenmode analyzer.
 
 ---
 
-## Highlights
+## Features
 
-- **Zero external C++ dependencies** — pure standard C++17 built with CMake (`aero_core` static library + `airplane_sim` CLI + `aero_tests` test suite).
-- **7-layer US Standard Atmosphere 1976** (`-5 km` to `86 km`) with continuous hydrostatic temperature, density, and speed of sound across all layer boundaries.
-- **Compressible Blade Element Theory (BET)** over 20 discrete strips (swept tapered wings, all-moving horizontal stabilator, and vertical fin/rudder) with precomputed strip caches:
+- Pure standard C++17 built with CMake (`aero_core` static library, `airplane_sim` CLI, and `aero_tests` test suite).
+- 7-layer US Standard Atmosphere 1976 (`-5 km` to `86 km`) with continuous hydrostatic temperature, density, and speed of sound across all layer boundaries.
+- Compressible Blade Element Theory (BET) over 20 discrete strips (swept tapered wings, all-moving horizontal stabilator, and vertical fin/rudder) with precomputed strip caches:
   - DATCOM/Polhamus subsonic lift-curve slope using half-chord sweep ($\Lambda_{c/2}$).
   - Ackeret linearized supersonic lift-curve slope with finite-AR tip Mach-cone loss.
   - $C^1$-continuous cubic Hermite blending across Mach `0.85–1.20`.
@@ -17,14 +17,14 @@ A dependency-free **C++17 6-DOF rigid-body flight simulator** modeling a light s
   - Wing-on-tail downwash with first-order wake convection lag ($\tau = l_t / V$).
   - Mach-dependent sigmoid stall blending into a flat-plate post-stall model.
   - Jones simple-sweep sideslip coupling ($C_{l_\beta}$) and signed orthogonal wind-axis force decomposition (lift, drag, side force).
-- **Full 6-DOF Rigid-Body Dynamics & RK4 Integrator** at 200 Hz (`dt = 0.005 s`):
+- 6-DOF rigid-body dynamics and RK4 integrator at 200 Hz (`dt = 0.005 s`):
   - Unit-quaternion attitude kinematics (no gimbal lock during integration).
   - Coupled inertia tensor including product of inertia $I_{xz}$.
   - First-order turbojet spool-up/spool-down lag with density lapse and Mach ram-pressure recovery.
   - First-order control-surface hydraulic actuator lag with slew-rate limiting.
   - Steady NED wind vector and 1-cosine vertical gust modeling.
-- **Damped 3D Newton-Raphson Trim Solver** solving $(\dot{u}, \dot{w}, \dot{q}) = (0, 0, 0)$ for steady level, climb, or descent flight-path angles ($\gamma$) using boundary-safe finite-difference Jacobians, Armijo-style backtracking line search, and diagnostic failure reporting.
-- **Linearization & Flight-Dynamics Eigenmode Analyzer** (`--analyze`): numerically extracts longitudinal (`A_lon`, `B_lon`) and lateral-directional (`A_lat`, `B_lat`) state-space matrices and computes eigenvalues via Householder Hessenberg reduction + Francis double-shift QR iteration to classify **Short Period, Phugoid, Dutch Roll, Roll Subsidence, and Spiral** modes.
+- Damped 3D Newton-Raphson trim solver solving $(\dot{u}, \dot{w}, \dot{q}) = (0, 0, 0)$ for steady level, climb, or descent flight-path angles ($\gamma$) using boundary-safe finite-difference Jacobians, Armijo-style backtracking line search, and diagnostic failure reporting.
+- Linearization and flight-dynamics eigenmode analyzer (`--analyze`): numerically extracts longitudinal (`A_lon`, `B_lon`) and lateral-directional (`A_lat`, `B_lat`) state-space matrices and computes eigenvalues via Householder Hessenberg reduction + Francis double-shift QR iteration to classify Short Period, Phugoid, Dutch Roll, Roll Subsidence, and Spiral modes.
 
 ---
 
@@ -137,19 +137,18 @@ python scripts/plot_telemetry.py output/telemetry.csv --out output/flight_profil
 
 ## Known Modeling Assumptions & Limitations
 
-To keep the solver fast and self-contained, a few higher-order aerodynamic effects remain simplified:
-- **Simplified downwash factor** — wing-on-tail downwash uses a single representative factor (`0.35`) with Mach and stall attenuation plus first-order wake lag rather than a spanwise horseshoe-vortex wake sheet.
-- **No store/gear/flap configuration or fuel-burn mass variation** — mass and inertia tensor remain constant throughout the flight.
-- **Geopotential height approximation** — `sampleAtmosphere()` treats geometric altitude directly as geopotential altitude (negligible error within normal atmospheric flight altitudes).
-- **Rigid airframe** — no aeroelastic wing twist, flutter, or control reversal.
+- Wing-on-tail downwash uses a single representative factor (`0.35`) with Mach and stall attenuation plus first-order wake lag rather than a spanwise horseshoe-vortex wake sheet.
+- Store, gear, flap configurations, and fuel-burn mass variation are not modeled; mass and inertia tensor stay constant throughout the flight.
+- `sampleAtmosphere()` treats geometric altitude directly as geopotential altitude.
+- The airframe is modeled as rigid, without aeroelastic wing twist, flutter, or control reversal.
 
 ---
 
-## Quick Glossary (For Non-Aerospace Readers)
+## Glossary
 
 - **6-DOF (Six Degrees of Freedom):** Motion in 3D translation ($x, y, z$) plus 3D rotation (roll, pitch, yaw).
 - **Blade Element Theory (BET):** Slicing each wing/tail into strips, computing local airflow velocity (including rotation $\boldsymbol{\omega} \times \mathbf{r}$), and summing every strip's lift, drag, and torque about the center of gravity.
 - **Trim:** Finding the exact angle of attack, elevator deflection, and throttle where all forces and pitching moments cancel out so the aircraft flies straight hands-off.
-- **Eigenmodes (Short Period, Phugoid, Dutch Roll, Roll Subsidence, Spiral):** The natural oscillation and decay patterns of an aircraft after a small disturbance—used by flight-dynamics engineers to evaluate handling qualities.
+- **Eigenmodes (Short Period, Phugoid, Dutch Roll, Roll Subsidence, Spiral):** The natural oscillation and decay patterns of an aircraft after a small disturbance.
 - **Wave Drag & Mach Tuck:** Near Mach 1, shock waves form over the wings and fuselage, causing a sharp drag spike (wave drag) and shifting the wing's lift center backward (Mach tuck), which pitches the nose down.
-- **RK4 (4th-Order Runge-Kutta):** A classic numerical integrator that samples derivatives four times per timestep to keep the trajectory accurate over long simulations.
+- **RK4 (4th-Order Runge-Kutta):** A numerical integrator that samples derivatives four times per timestep.
